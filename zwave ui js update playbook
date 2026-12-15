@@ -1,102 +1,135 @@
-# Updating zwave-js-ui (Docker, DietPi RPi4)
+# Z-Wave JS UI — rpi4-dietpi
 
-Host: `rpi4-dietpi` · Container: `zwave-js-ui` · Image: `zwavejs/zwave-js-ui`
+Z-Wave JS UI running in Docker on the DietPi Raspberry Pi 4 (`rpi4-dietpi`, `192.168.24.57`, static IP on `eth0`). Controls the home's Z-Wave network via a USB Z-Wave stick plugged into the Pi.
 
-## Why this comes up
+## History
 
-Home Assistant Core checks the **internal zwave-js-server protocol version**
-("api schema") bundled inside zwave-js-ui — separate from the zwave-js-ui
-app version number itself. A HA Core update can require a newer api schema
-than your current zwave-js-ui build supports, breaking the Z-Wave JS
-integration until the container is updated.
+- Originally run via a plain `docker run` command (no compose).
+- Migrated to Docker Compose on 2026-12-15 for easier updates. The existing named volume (`zwave-config`) was reused as-is, so no data was lost in the migration — same paired devices, same network.
+- Planned: migrate this whole service to a Proxmox VM/LXC later. When that happens, the thing to carry over is the `zwave-config` volume (see Backup section) and a way to pass the Z-Wave USB stick through to the new host.
 
-Typical errors seen in HA:
-- `The version of Z-Wave Server you are currently running is too old for
-  this version of Home Assistant.`
-- `Invalid server version: Z-Wave JS Server version (x.x.x) is
-  incompatible. Update the Z-Wave JS Server to a version that supports at
-  least api schema NN.`
+## Current setup
 
-## Current container config (as of 2026-10)
+| Item | Value |
+|---|---|
+| Host | `rpi4-dietpi` (DietPi on Raspberry Pi 4), static IP `192.168.24.57` |
+| Image | `zwavejs/zwave-js-ui:latest` |
+| Container name | `zwave-js-ui` |
+| Web UI port | `8091` → http://192.168.24.57:8091 |
+| Z-Wave JS server/websocket port | `3000` |
+| USB device | `/dev/ttyACM0` (Z-Wave controller stick) |
+| Config volume | Docker named volume `zwave-config` → `/usr/src/app/store` in container |
+| Restart policy | `unless-stopped` |
+| Compose file location | `/mnt/dietpi_userdata/docker-data/zwave-js-ui/docker-compose.yml` |
 
+### `docker-compose.yml`
+
+```yaml
+services:
+  zwave-js-ui:
+    container_name: zwave-js-ui
+    image: zwavejs/zwave-js-ui:latest
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+      - "8091:8091"
+    devices:
+      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - zwave-config:/usr/src/app/store
+
+volumes:
+  zwave-config:
+    external: true
 ```
-Volume:  zwave-config:/usr/src/app/store
-Device:  /dev/ttyACM0:/dev/ttyACM0
-Ports:   3000:3000, 8091:8091
-Restart: unless-stopped
-```
 
-## Steps
+`external: true` means compose will use the existing `zwave-config` volume rather than create a new one. This matters if you ever recreate this stack from scratch (see Disaster Recovery below) — the volume must already exist, or be restored, before `docker compose up` is run.
 
-### 1. Back up the current container config (before touching anything)
+## Day-to-day operations
+
+All commands run from the compose file's directory:
+
 ```bash
-sudo docker inspect zwave-js-ui > zwave-js-ui-backup-config.json
+cd /mnt/dietpi_userdata/docker-data/zwave-js-ui
 ```
-Keep this somewhere safe. If anything goes sideways, it has the exact
-Binds/Devices/Ports to recreate from.
 
-### 2. Stop and remove the old container
-The `zwave-config` named volume persists independently of the container —
-removing the container does **not** touch paired devices/network config.
+**Update to latest version:**
 ```bash
-sudo docker stop zwave-js-ui
-sudo docker rm zwave-js-ui
+sudo docker compose pull
+sudo docker compose up -d
 ```
 
-### 3. Remove the stale local image — don't skip this
-**Lesson learned (Oct 2026):** `docker pull zwavejs/zwave-js-ui:latest`
-silently reused the cached local image instead of fetching a new one, even
-though a newer version existed on the registry. Recreating the container
-afterward just relaunched the same old version. Explicitly removing the
-local image first forces a real re-pull.
+**Check status / logs:**
 ```bash
-sudo docker rmi zwavejs/zwave-js-ui:latest
-sudo docker images zwavejs/zwave-js-ui   # should return nothing
+sudo docker ps | grep zwave
+sudo docker logs zwave-js-ui --tail 50
 ```
 
-### 4. Pull fresh and watch the output
+**Check installed version:**
 ```bash
-sudo docker pull zwavejs/zwave-js-ui:latest
+sudo docker inspect zwave-js-ui --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
 ```
-Confirm you see real `Downloading`/`Extracting` progress for multiple
-layers (hundreds of MB), not an instant "already up to date." If it's
-suspiciously fast, the pull likely didn't get anything new — check
-https://hub.docker.com/r/zwavejs/zwave-js-ui/tags for the current version
-and pull that explicit tag instead of `:latest`.
 
-### 5. Recreate the container
+**Restart without updating:**
 ```bash
-sudo docker run -d \
-  --name zwave-js-ui \
-  --restart unless-stopped \
-  -v zwave-config:/usr/src/app/store \
-  --device=/dev/ttyACM0:/dev/ttyACM0 \
-  -p 3000:3000 \
-  -p 8091:8091 \
-  zwavejs/zwave-js-ui:latest
+sudo docker compose restart
 ```
 
-### 6. Verify the version actually changed
+**Stop / start:**
 ```bash
-sudo docker inspect zwave-js-ui --format '{{json .Config.Labels}}'
+sudo docker compose stop
+sudo docker compose start
 ```
-Check `org.opencontainers.image.version` and `...created` — both should be
-newer than before the update, not identical.
 
-### 7. Verify devices survived
-Open `http://<rpi-ip>:8091` and confirm all paired Z-Wave devices are still
-listed.
+## What to back up
 
-### 8. Verify Home Assistant is happy
-Check Settings → Devices & services → Z-Wave JS integration — the error
-should clear on its own retry, or restart HA Core if it doesn't within a
-minute or two.
+The only thing that matters for disaster recovery is the **`zwave-config` named volume**. It contains the Z-Wave network database — all paired devices, their configuration, scenes, and the network security keys (S0/S2). Losing it means re-pairing every Z-Wave device in the house.
 
-## If `:latest` still doesn't move after removing the local image
+On-disk location of the volume's data:
+```
+/mnt/dietpi_userdata/docker-data/volumes/zwave-config/_data
+```
 
-Docker Hub's `latest` tag can occasionally lag behind the project's actual
-newest release. Pull an explicit version tag instead:
+### Backup command
+
 ```bash
-sudo docker pull zwavejs/zwave-js-ui:<version>
+sudo tar -czf zwave-config-backup-$(date +%Y%m%d).tar.gz \
+  -C /mnt/dietpi_userdata/docker-data/volumes/zwave-config/_data .
 ```
-then recreate using that explicit tag in place of `:latest` in step 5.
+
+Copy the resulting `.tar.gz` off the Pi (to the git repo's backup location, NAS, or wherever other homelab backups go — don't rely on this Pi's own disk as the only copy).
+
+**Do this before:**
+- Any `docker compose pull` / update (in case a new version breaks something)
+- Any migration to Proxmox
+- Any Pi OS reinstall or SD card swap
+
+### Restore command (on a fresh install)
+
+```bash
+# create the empty named volume first
+sudo docker volume create zwave-config
+
+# extract the backup into it
+sudo tar -xzf zwave-config-backup-YYYYMMDD.tar.gz \
+  -C /mnt/dietpi_userdata/docker-data/volumes/zwave-config/_data
+
+# then bring up the stack as normal
+cd /mnt/dietpi_userdata/docker-data/zwave-js-ui
+sudo docker compose up -d
+```
+
+## Recreating from scratch (disaster recovery)
+
+1. Install Docker on the target host.
+2. Restore the `zwave-config` volume from backup (see above), **or** if migrating from a live system, use `docker run --rm -v zwave-config:/from -v /path/to/new/location:/to alpine cp -a /from/. /to/` to copy the volume directly between hosts instead of going through a tar backup.
+3. Confirm the Z-Wave USB stick's device path on the new host (`ls /dev/serial/by-id/` or `/dev/ttyACM*` / `/dev/ttyUSB*`) — it may differ from `/dev/ttyACM0` depending on the host. Update the `devices:` line in `docker-compose.yml` if so.
+4. Copy `docker-compose.yml` to the new host.
+5. `sudo docker compose up -d`
+6. Check the web UI at `<new-host-ip>:8091` and confirm all devices show as connected.
+
+## Notes for the Proxmox migration (future)
+
+- If running as an LXC: USB passthrough needs to be configured for the Z-Wave stick's device path, since LXC device passthrough differs from a plain Docker `--device` flag on bare metal.
+- If running as a VM: the stick needs full USB passthrough to the VM (or a USB-over-IP solution if the stick must stay physically near the Pi).
+- Either way, copy over the `zwave-config` volume using the backup/restore steps above — this preserves all paired devices without needing to re-pair anything.
